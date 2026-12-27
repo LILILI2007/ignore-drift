@@ -6,13 +6,13 @@ import subprocess
 import sys
 
 
-def git(repo, *args):
+def git(repo, *args, data=b"", allow_no_match=False):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
     proc = subprocess.run(
         ["git", "-C", repo, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
-         *args], capture_output=True, env=env)
-    if proc.returncode:
+         *args], input=data, capture_output=True, env=env)
+    if proc.returncode and not (allow_no_match and proc.returncode == 1):
         raise ValueError("Git failed. Check repository access and Git version.")
     return proc.stdout, bool(proc.stderr)
 
@@ -34,7 +34,44 @@ def paths(items):
             yield {"path_hex": raw.hex()}
 
 
-def compare(repo, longpaths=False, show=False, local_excludes=False):
+def rule_locations(repo, key, hidden, items):
+    # check-ignore always uses standard excludes. It cannot reproduce
+    # the per-directory-only listing when local rules are disabled.
+    if not items or hidden == "gitignore":
+        return {}, False
+    args = [] if hidden == "standard" else ["-c", key + "=" + hidden]
+    ordered = sorted(items)
+    # check-ignore rejects literal pathspec magic. Protect leading colons.
+    query = [b"./" + path if path.startswith(b":") else path for path in ordered]
+    data, warning = git(repo, *args, "check-ignore", "--no-index",
+                        "--stdin", "-v", "-n", "-z", data=b"\0".join(query) + b"\0",
+                        allow_no_match=True)
+    fields = data.split(b"\0")
+    if fields[-1] or len(fields) != len(ordered) * 4 + 1:
+        raise ValueError("Incomplete rule response")
+    locations = {}
+    for i, path in enumerate(ordered):
+        source, line, pattern, actual = fields[4*i:4*i+4]
+        if actual != query[i]:
+            raise ValueError("Unexpected rule response")
+        if not source or pattern.startswith(b"!"):
+            continue
+        if not line.isdigit():
+            raise ValueError("Invalid rule line")
+        if source == b".gitignore" or (source.endswith(b"/.gitignore") and
+                                       path.startswith(source[:-len(b".gitignore")])):
+            name = source.decode("utf8", "backslashreplace")
+        elif source == b".git/info/exclude":
+            name = "info/exclude"
+        else:
+            name = "external"
+        locations[path] = dict(source=name, line=int(line))
+    return locations, warning
+
+
+def compare(repo, longpaths=False, show=False, local_excludes=False, explain=False):
+    if explain and not show:
+        raise ValueError("--explain requires --paths")
     if local_excludes and longpaths:
         raise ValueError("Choose a single comparison")
     info, warning = git(repo, "rev-parse", "--is-inside-work-tree", "--show-prefix")
@@ -48,10 +85,17 @@ def compare(repo, longpaths=False, show=False, local_excludes=False):
     on, warn_on = listing(repo, key, right)
     result = dict(setting=key, complete=not (warn_off or warn_on),
                   warnings=[v for v, flag in ((left, warn_off), (right, warn_on)) if flag])
-    for label, items in (("only_" + left, off - on), ("only_" + right, on - off)):
+    for label, hidden, items in (("only_" + left, right, off - on), ("only_" + right, left, on - off)):
         result[label] = {"count": len(items)}
         if show:
             result[label]["files"] = list(paths(items))
+            if explain:
+                locations, warning = rule_locations(repo, key, hidden, items)
+                if warning:
+                    result["warnings"].append("check-ignore " + hidden)
+                    result["complete"] = False
+                for raw, row in zip(sorted(items), result[label]["files"]):
+                    row["rule"] = locations.get(raw)
     return result
 
 
@@ -64,10 +108,11 @@ def main():
     modes.add_argument("--local-excludes", action="store_true",
                        help="compare .gitignore alone with all standard excludes")
     parser.add_argument("--paths", action="store_true", help="include potentially private filenames")
+    parser.add_argument("--explain", action="store_true", help="add rule locations to --paths")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        result = compare(args.repo, args.longpaths, args.paths, args.local_excludes)
+        result = compare(args.repo, args.longpaths, args.paths, args.local_excludes, args.explain)
     except (ValueError, OSError) as error:
         print(str(error) if isinstance(error, ValueError) else "Cannot run Git.", file=sys.stderr)
         return 2
@@ -79,7 +124,11 @@ def main():
         for label in labels:
             print(label, result[label]["count"])
             for item in result[label].get("files", []):
-                print(" ", ascii(item["path"]) if "path" in item else "hex=" + item["path_hex"])
+                name = ascii(item["path"]) if "path" in item else "hex=" + item["path_hex"]
+                rule = item.get("rule")
+                if rule:
+                    name += " " + ascii(rule["source"]) + " line " + str(rule["line"])
+                print(" ", name)
     if not result["complete"]:
         print("Incomplete comparison. Git emitted diagnostics for " +
               ", ".join(result["warnings"]) + ". Treat differences as provisional.", file=sys.stderr)

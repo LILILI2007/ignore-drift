@@ -75,6 +75,25 @@ listings using `--exclude-per-directory=.gitignore` and `--exclude-standard`.
 Both use the current working tree, including uncommitted ignore files.
 It does not reproduce a clean clone. Run separately from `--longpaths`.
 
+## Locate a matching rule
+
+```sh
+python ignore_drift.py -C /path/to/repository --paths --explain --json
+python ignore_drift.py -C /path/to/repository --local-excludes --paths --explain
+```
+
+For each difference, look up the path using the configuration where it
+was hidden. For example, private.TMP in the first example gets
+`"rule": {"source": ".gitignore", "line": 1}` from the case-insensitive
+run. The tool batches lookups with `git check-ignore --no-index`.
+Line numbers start at 1. It omits pattern text and labels external
+exclude files as `external` to avoid printing absolute paths.
+
+A matching rule is a debugging clue. Index matching can also affect
+visibility. A null rule means no positive match was available, including
+when only the per-directory listing hid a path. The option requires
+`--paths` because the report includes filenames.
+
 ## Git for Windows
 
 `--longpaths` compares core.longpaths=false and true, leaving case

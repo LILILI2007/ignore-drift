@@ -142,6 +142,45 @@ class Tests(unittest.TestCase):
         self.cli(code=1)
         self.assertEqual(index.read_bytes(), before)
 
+    def test_explain(self):
+        self.fixture()
+        data = json.loads(self.cli("--paths", "--explain", "--json", code=1).stdout)
+        for label, line in [("only_false", 1), ("only_true", 2)]:
+            self.assertEqual(data[label]["files"][0]["rule"], {"source": ".gitignore", "line": line})
+        self.cli("--explain", code=2)
+
+    def test_explain_nested(self):
+        nested = self.repo / "sub"
+        nested.mkdir()
+        (nested / ".gitignore").write_bytes(b"# comment\n*.tmp\n")
+        (nested / "x.TMP").touch()
+        self.assertIn(b"'sub/.gitignore' line 2", self.cli("--paths", "--explain", code=1).stdout)
+
+    def test_explain_external(self):
+        (self.root / "empty").write_bytes(b"*.tmp\n")
+        (self.repo / "x.tmp").touch()
+        p = self.cli("--paths", "--explain", "--local-excludes", "--json", code=1)
+        self.assertNotIn(b"empty", p.stdout)
+        self.assertNotIn(b"*.tmp", p.stdout)
+        rule = json.loads(p.stdout)["only_gitignore"]["files"][0]["rule"]
+        self.assertEqual(rule, {"source": "external", "line": 1})
+
+    def test_unmatched(self):
+        locations, warning = drift.rule_locations(self.repo, "core.ignoreCase", "true", {b"x"})
+        self.assertEqual(locations, {})
+        self.assertFalse(warning)
+
+    def test_colon_query(self):
+        self.fixture()
+        locations, warning = drift.rule_locations(self.repo, "core.ignoreCase", "true", {b":x.TMP"})
+        self.assertEqual(locations[b":x.TMP"]["line"], 1)
+        self.assertFalse(warning)
+
+    def test_unexpected_output(self):
+        with patch.object(drift, "git", return_value=(b"\0\0\0different\0", False)):
+            with self.assertRaisesRegex(ValueError, "Unexpected rule"):
+                drift.rule_locations(self.repo, "core.ignoreCase", "true", {b"x"})
+
 
 if __name__ == "__main__":
     unittest.main()
