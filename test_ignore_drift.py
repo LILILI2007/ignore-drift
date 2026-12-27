@@ -105,6 +105,35 @@ class Tests(unittest.TestCase):
         (self.repo / "LOCAL.TMP").touch()
         self.assertIn(b"LOCAL.TMP", self.cli("--paths", code=1).stdout)
 
+    def test_standard_sources(self):
+        (self.root / "empty").write_bytes(b"*.cache\n")
+        info = self.repo / ".git/info"
+        info.mkdir(exist_ok=True)
+        (info / "exclude").write_bytes(b"local/\n")
+        (self.repo / "local").mkdir()
+        (self.repo / ".gitignore").write_bytes(b"!shared.cache\n")
+        for name in ("local/data", "private.cache", "shared.cache"):
+            (self.repo / name).touch()
+        result = self.cli("--local-excludes", "--json", "--paths", code=1)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["only_gitignore"]["files"],
+                         [{"path": "local/data"}, {"path": "private.cache"}])
+        self.assertEqual(data["only_standard"]["count"], 0)
+        redacted = self.cli("--local-excludes", code=1)
+        self.assertNotIn(b"private.cache", redacted.stdout)
+        self.assertIn(b"only_gitignore 2", redacted.stdout)
+
+    def test_nested_rules_still_apply(self):
+        (self.root / "empty").write_bytes(b"*.tmp\n")
+        sub = self.repo / "sub"
+        sub.mkdir()
+        (sub / ".gitignore").write_bytes(b"*.tmp\n")
+        (sub / "data.tmp").touch()
+        self.cli("--local-excludes")
+
+    def test_incompatible_comparisons(self):
+        self.cli("--local-excludes", "--longpaths", code=2)
+
     def test_no_index_change(self):
         self.fixture()
         self.git("add", "same")

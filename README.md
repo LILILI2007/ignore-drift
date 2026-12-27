@@ -52,6 +52,29 @@ Review your patterns and filenames before staging. For example, use
 `*.[tT][mM][pP]` to ignore all ASCII case variants of the suffix.
 Avoid changing the repository's filesystem settings to silence a finding.
 
+## Find files hidden by local rules
+
+When [files are missing from Git status](https://stackoverflow.com/questions/9436405/why-is-git-is-ignoring-files-that-arent-in-the-gitignore-file),
+compare per-directory .gitignore files alone with the standard rules
+that also include the repository's info/exclude and user excludes.
+
+```sh
+python ignore_drift.py -C /path/to/repository --local-excludes
+python ignore_drift.py -C /path/to/repository --local-excludes --paths --json
+```
+
+`only_gitignore` counts paths visible with .gitignore rules alone but
+hidden with all standard rules. For example, a global *.cache rule
+can hide a generated file while a teammate sees it as untracked.
+`only_standard` counts the reverse difference. Use
+`git check-ignore -v -- path/to/file` locally to identify the rule.
+Consider adding a shared pattern if everyone generates the same files.
+
+This compares two [git ls-files](https://git-scm.com/docs/git-ls-files)
+listings using `--exclude-per-directory=.gitignore` and `--exclude-standard`.
+Both use the current working tree, including uncommitted ignore files.
+It does not reproduce a clean clone. Run separately from `--longpaths`.
+
 ## Git for Windows
 
 `--longpaths` compares core.longpaths=false and true, leaving case
@@ -69,8 +92,8 @@ Git for Windows.
   usage, Git failure or diagnostics. If either listing emits diagnostics,
   results are provisional, JSON complete is false and warnings lists
   the affected settings. A fatal error may leave stdout empty.
-* Two runs of `git ls-files --others --exclude-standard -z` compare
-  the same working tree, including local and global excludes. Git
+* Two runs of `git ls-files --others -z` compare the same working tree.
+  Both use standard excludes except as described above. Git
   environment overrides are cleared for the child processes. Filesystem
   monitoring, optional locks and the untracked cache are disabled.
 * Use a trusted, stable checkout. Large untracked sets take memory.

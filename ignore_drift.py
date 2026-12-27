@@ -18,8 +18,9 @@ def git(repo, *args):
 
 
 def listing(repo, key, setting):
-    data, warning = git(repo, "-c", key + "=" + setting, "ls-files", "-z",
-                        "--others", "--exclude-standard", "--full-name")
+    config = [] if key == "local-excludes" else ["-c", key + "=" + setting]
+    exclude = "--exclude-per-directory=.gitignore" if setting == "gitignore" else "--exclude-standard"
+    data, warning = git(repo, *config, "ls-files", "-z", "--others", exclude, "--full-name")
     if data and not data.endswith(b"\0"):
         raise ValueError("Incomplete Git output")
     return set(data.split(b"\0")) - {b""}, warning
@@ -33,16 +34,21 @@ def paths(items):
             yield {"path_hex": raw.hex()}
 
 
-def compare(repo, longpaths=False, show=False):
+def compare(repo, longpaths=False, show=False, local_excludes=False):
+    if local_excludes and longpaths:
+        raise ValueError("Choose a single comparison")
     info, warning = git(repo, "rev-parse", "--is-inside-work-tree", "--show-prefix")
     if warning or info.splitlines() != [b"true", b""]:
         raise ValueError("Use -C with the root of a Git working tree.")
     key = "core.longpaths" if longpaths else "core.ignoreCase"
-    off, warn_off = listing(repo, key, "false")
-    on, warn_on = listing(repo, key, "true")
+    left, right = "false", "true"
+    if local_excludes:
+        key, left, right = "local-excludes", "gitignore", "standard"
+    off, warn_off = listing(repo, key, left)
+    on, warn_on = listing(repo, key, right)
     result = dict(setting=key, complete=not (warn_off or warn_on),
-                  warnings=[v for v, flag in (("false", warn_off), ("true", warn_on)) if flag])
-    for label, items in (("only_false", off - on), ("only_true", on - off)):
+                  warnings=[v for v, flag in ((left, warn_off), (right, warn_on)) if flag])
+    for label, items in (("only_" + left, off - on), ("only_" + right, on - off)):
         result[label] = {"count": len(items)}
         if show:
             result[label]["files"] = list(paths(items))
@@ -52,21 +58,25 @@ def compare(repo, longpaths=False, show=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-C", dest="repo", default=".", help="Git working tree root")
-    parser.add_argument("--longpaths", action="store_true",
-                        help="compare core.longpaths instead (Git for Windows)")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--longpaths", action="store_true",
+                       help="compare core.longpaths instead (Git for Windows)")
+    modes.add_argument("--local-excludes", action="store_true",
+                       help="compare .gitignore alone with all standard excludes")
     parser.add_argument("--paths", action="store_true", help="include potentially private filenames")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        result = compare(args.repo, args.longpaths, args.paths)
+        result = compare(args.repo, args.longpaths, args.paths, args.local_excludes)
     except (ValueError, OSError) as error:
         print(str(error) if isinstance(error, ValueError) else "Cannot run Git.", file=sys.stderr)
         return 2
+    labels = [key for key in result if key.startswith("only_")]
     if args.json:
         print(json.dumps(result))
     else:
         print(result["setting"])
-        for label in ("only_false", "only_true"):
+        for label in labels:
             print(label, result[label]["count"])
             for item in result[label].get("files", []):
                 print(" ", ascii(item["path"]) if "path" in item else "hex=" + item["path_hex"])
@@ -74,7 +84,7 @@ def main():
         print("Incomplete comparison. Git emitted diagnostics for " +
               ", ".join(result["warnings"]) + ". Treat differences as provisional.", file=sys.stderr)
         return 2
-    return int(bool(result["only_false"]["count"] or result["only_true"]["count"]))
+    return int(any(result[label]["count"] for label in labels))
 
 
 if __name__ == "__main__":
