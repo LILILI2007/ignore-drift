@@ -105,13 +105,59 @@ in the false run. Check the warning locally with
 Try a shorter checkout location. This option may have no effect outside
 Git for Windows.
 
+## Check a linked worktree after setup
+
+[Codex issue 60015](https://github.com/openai/codex/issues/60015)
+describes local inputs missing from newly created worktrees. After
+running your usual setup, use Git 2.31+ and two distinct worktree roots
+from the same repository. Put patterns such as the following in the
+source root's `.worktreeinclude` (use a regular file).
+
+```gitignore
+.env*
+!.env.example
+cache/*.cfg
+```
+
+```sh
+python ignore_drift.py -C /work/main --worktree /work/topic --json
+python ignore_drift.py -C /work/main --worktree /work/topic --paths
+```
+
+The source selection (`expected`) intersects two untracked file lists
+from Git. One uses `--ignored --exclude-from=.worktreeinclude` with
+Git exclude syntax, the other uses `--ignored --exclude-standard`.
+This defines an independent check. Other tools can interpret patterns
+differently. The target's include file is irrelevant.
+
+A match needs an ordinary file at both ends and an exact path in the
+target's ignored untracked listing. Counts explain any differences.
+
+* `missing` means no target file or a missing parent.
+* `tracked` means the target index owns that path, even after local deletion.
+* `special` flags a nonregular source or target, a blocking parent,
+  a symlink or a Windows reparse point along the path.
+* `unconfirmed` means an existing regular file was absent from the
+  target ignored list. Check for visible untracked files with
+  `git status --short --untracked-files=all` locally before staging.
+  Spelling differences can also cause this result.
+
+Exit 1 means findings, 2 means an error (including Git diagnostics).
+Exit 0 with `expected 0` is an empty selection. Check source rules
+and inputs if unexpected. Only use `--paths` in private logs.
+This mode reads rules and metadata, copies nothing and never compares
+file contents. Missing files in both trees go undetected. An empty
+placeholder can pass. Review access before provisioning secrets.
+Listing ignored build caches can consume considerable time and memory.
+
+
 ## Limits and automation
 
 * Exit 0 means both lists agree. Exit 1 means differences. Exit 2 means
   usage, Git failure or diagnostics. If either listing emits diagnostics,
   results are provisional, JSON complete is false and warnings lists
   the affected settings. A fatal error may leave stdout empty.
-* Two runs of `git ls-files --others -z` compare the same working tree.
+* Outside worktree mode, two runs of `git ls-files --others -z` compare the same working tree.
   Both use standard excludes except as described above. Git
   environment overrides are cleared for the child processes. Filesystem
   monitoring, optional locks and the untracked cache are disabled.

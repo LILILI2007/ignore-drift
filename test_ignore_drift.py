@@ -32,6 +32,75 @@ class Tests(unittest.TestCase):
         self.assertEqual(p.returncode, code, p.stderr)
         return p
 
+    def linked(self):
+        self.git("config", "core.autocrlf", "false")
+        (self.repo / ".worktreeinclude").write_bytes(
+            b".env*\n!.env.example\ncache/*.cfg\nnotes\ntracked\n")
+        (self.repo / ".gitignore").write_bytes(b".env*\ncache/\n")
+        (self.repo / "tracked").touch()
+        self.git("add", ".gitignore", ".worktreeinclude", "tracked")
+        self.git("-c", "user.name=Tests", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        target = self.root / "linked tree"
+        self.git("worktree", "add", "-q", "--detach", str(target))
+        (self.repo / "cache").mkdir()
+        for name in (".env.private", ".env.example", "cache/a b.cfg", "cache/a.log", "notes"):
+            (self.repo / name).write_bytes(b"secret fixture")
+        return target
+
+    def test_worktree_selection(self):
+        target = self.linked()
+        p = self.cli("--worktree", target, "--json", code=1)
+        self.assertNotIn(b"private", p.stdout + p.stderr)
+        result = json.loads(p.stdout)
+        self.assertEqual(result["expected"], 2)
+        self.assertEqual(result["missing"], {"count": 2})
+        self.assertFalse((target / ".env.private").exists())
+
+    def test_worktree_present(self):
+        target = self.linked()
+        (target / ".env.private").touch()
+        (target / "cache").mkdir()
+        (target / "cache/a b.cfg").touch()
+        self.assertIn(b"missing 0", self.cli("--worktree", target).stdout)
+
+    def test_worktree_rule_change(self):
+        target = self.linked()
+        (target / ".gitignore").write_bytes(b"cache/\n")
+        (target / ".env.private").touch()
+        p = self.cli("--worktree", target, "--paths", "--json", code=1)
+        self.assertEqual(json.loads(p.stdout)["unconfirmed"]["files"], [{"path": ".env.private"}])
+        self.assertNotIn(b"secret fixture", p.stdout + p.stderr)
+
+    def test_worktree_index_and_blocked_parent(self):
+        target = self.linked()
+        (target / ".env.private").touch()
+        self.git("-C", str(target), "add", "-f", ".env.private")
+        (target / ".env.private").unlink()
+        (target / "cache").touch()
+        result = json.loads(self.cli("--worktree", target, "--json", code=1).stdout)
+        self.assertEqual(result["tracked"]["count"], 1)
+        self.assertEqual(result["special"]["count"], 1)
+
+    def test_worktree_requires_rules(self):
+        target = self.linked()
+        (self.repo / ".worktreeinclude").unlink()
+        self.cli("--worktree", target, code=2)
+
+    def test_worktree_boundaries(self):
+        target = self.linked()
+        self.cli("--worktree", self.repo, code=2)
+        self.cli("--worktree", target, "--paths", "--explain", code=2)
+        other = self.root / "other"
+        self.git("init", "-q", str(other))
+        self.cli("--worktree", other, code=2)
+
+    def test_worktree_empty(self):
+        target = self.linked()
+        (self.repo / ".worktreeinclude").write_bytes(b"# none\n")
+        self.assertIn(b"expected 0", self.cli("--worktree", target).stdout)
+
+
     def fixture(self):
         (self.repo / ".gitignore").write_bytes(b"*.tmp\n*.log\n!keep.LOG\n")
         for name in ["private.TMP", "keep.log", "same", "both.tmp"]:

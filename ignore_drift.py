@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import stat
 import subprocess
 import sys
 
@@ -99,6 +100,71 @@ def compare(repo, longpaths=False, show=False, local_excludes=False, explain=Fal
     return result
 
 
+def file_kind(root, raw):
+    current = root
+    parts = os.fsdecode(raw).split("/")
+    for i, part in enumerate(parts):
+        current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return "missing"
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+            return "special"
+        if i == len(parts) - 1:
+            return "regular" if stat.S_ISREG(info.st_mode) else "special"
+        if not stat.S_ISDIR(info.st_mode):
+            return "special"
+
+
+def worktree(repo, target, show=False):
+    def query(root, *args):
+        data, warning = git(root, *args)
+        if warning:
+            raise ValueError("Git diagnostics during worktree comparison.")
+        return data
+
+    def common(root):
+        if query(root, "rev-parse", "--is-inside-work-tree", "--show-prefix") != b"true\n\n":
+            raise ValueError("Expected a Git working tree root.")
+        return query(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+    if common(repo) != common(target) or os.path.samefile(repo, target):
+        raise ValueError("Choose distinct worktrees of the same repository.")
+    if file_kind(repo, b".worktreeinclude") != "regular":
+        raise ValueError("Expected a regular .worktreeinclude in the source root.")
+
+    def listed(root, *args):
+        data = query(root, "ls-files", "-z", *args)
+        if data and not data.endswith(b"\0"):
+            raise ValueError("Incomplete Git output")
+        return set(data.split(b"\0")) - {b""}
+
+    selected = listed(repo, "--others", "--ignored", "--exclude-from=.worktreeinclude")
+    ignored = ("--others", "--ignored", "--exclude-standard")
+    expected = selected & listed(repo, *ignored)
+    present = listed(target, *ignored)
+    tracked = listed(target, "--cached")
+    groups = {key: set() for key in ("missing", "tracked", "special", "unconfirmed")}
+    for raw in expected:
+        if file_kind(repo, raw) != "regular":
+            groups["special"].add(raw)
+        elif raw in tracked:
+            groups["tracked"].add(raw)
+        else:
+            kind = file_kind(target, raw)
+            if kind != "regular":
+                groups[kind].add(raw)
+            elif raw not in present:
+                groups["unconfirmed"].add(raw)
+    result = dict(setting="worktree", complete=True, warnings=[], expected=len(expected))
+    for key, items in groups.items():
+        result[key] = {"count": len(items)}
+        if show:
+            result[key]["files"] = list(paths(items))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-C", dest="repo", default=".", help="Git working tree root")
@@ -107,20 +173,29 @@ def main():
                        help="compare core.longpaths instead (Git for Windows)")
     modes.add_argument("--local-excludes", action="store_true",
                        help="compare .gitignore alone with all standard excludes")
+    modes.add_argument("--worktree", metavar="TARGET",
+                       help="audit ignored .worktreeinclude files in a linked worktree")
     parser.add_argument("--paths", action="store_true", help="include potentially private filenames")
     parser.add_argument("--explain", action="store_true", help="add rule locations to --paths")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        result = compare(args.repo, args.longpaths, args.paths, args.local_excludes, args.explain)
+        if args.worktree is not None:
+            if args.explain:
+                raise ValueError("--explain is unavailable with --worktree")
+            result = worktree(args.repo, args.worktree, args.paths)
+        else:
+            result = compare(args.repo, args.longpaths, args.paths, args.local_excludes, args.explain)
     except (ValueError, OSError) as error:
         print(str(error) if isinstance(error, ValueError) else "Cannot run Git.", file=sys.stderr)
         return 2
-    labels = [key for key in result if key.startswith("only_")]
+    labels = [key for key in result if isinstance(result[key], dict)]
     if args.json:
         print(json.dumps(result))
     else:
         print(result["setting"])
+        if "expected" in result:
+            print("expected", result["expected"])
         for label in labels:
             print(label, result[label]["count"])
             for item in result[label].get("files", []):
