@@ -48,6 +48,56 @@ class Tests(unittest.TestCase):
             (self.repo / name).write_bytes(b"secret fixture")
         return target
 
+    def test_required_missing_both(self):
+        target = self.linked()
+        p = self.cli("--require-ignored", ".env.absent", "--json", repo=target, code=1)
+        self.assertNotIn(b".env", p.stdout)
+        self.assertEqual(json.loads(p.stdout)["missing"]["count"], 1)
+
+    def test_required_ready(self):
+        (self.repo / ".gitignore").write_bytes(b"cache/\n")
+        (self.repo / "cache").mkdir()
+        (self.repo / "cache/a b").write_bytes(b"private")
+        p = self.cli("--require-ignored", "cache/a b", "--require-ignored", "cache/a b")
+        self.assertIn(b"expected 1", p.stdout)
+        self.assertNotIn(b"private", p.stdout)
+
+    def test_required_empty_visible(self):
+        target = self.linked()
+        (target / ".env").touch()
+        (target / "notes").write_bytes(b"private")
+        p = self.cli("--require-ignored", ".env", "--require-ignored", "notes",
+                     "--paths", "--json", repo=target, code=1)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["empty"]["files"], [{"path": ".env"}])
+        self.assertEqual(data["unconfirmed"]["files"], [{"path": "notes"}])
+
+    def test_required_tracked_deleted(self):
+        target = self.linked()
+        (target / "tracked").unlink()
+        p = self.cli("--require-ignored", "tracked", repo=target, code=1)
+        self.assertIn(b"tracked 1", p.stdout)
+
+    def test_required_special(self):
+        self.linked()
+        p = self.cli("--require-ignored", "cache", "--require-ignored", "notes/file", code=1)
+        self.assertIn(b"special 2", p.stdout)
+
+    def test_required_nested(self):
+        self.linked()
+        self.git("init", "-q", "cache")
+        p = self.cli("--require-ignored", "cache/a.log", code=1)
+        self.assertIn(b"special 1", p.stdout)
+
+    def test_required_invalid(self):
+        for path in ("", "../x", "a//b", "./x", "a/.Git/config", "C:/temp", "/abs"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                drift.require_ignored(self.repo, [path])
+
+    def test_required_conflict(self):
+        self.cli("--require-ignored", ".env", "--explain", code=2)
+        self.cli("--require-ignored", ".env", "--longpaths", code=2)
+
     def test_worktree_selection(self):
         target = self.linked()
         p = self.cli("--worktree", target, "--json", code=1)

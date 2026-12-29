@@ -105,6 +105,38 @@ in the false run. Check the warning locally with
 Try a shorter checkout location. This option may have no effect outside
 Git for Windows.
 
+## Require local files after setup
+
+A setup script can be present even when it never ran, as reported in
+[Codex #27584](https://github.com/openai/codex/issues/27584). Check
+the actual outputs in a single working tree, even if no source checkout
+has the files. For example, suppose your project ignores `.env` and
+`config/local.json` and both must contain data.
+
+```sh
+python ignore_drift.py -C /work/topic --require-ignored .env --require-ignored config/local.json --json
+```
+
+Each distinct literal path must be a nonempty regular file listed by Git
+as ignored and untracked. Use root-relative paths with forward slashes,
+exact spelling and no colon, dot segments or .git components. This
+mode needs no .worktreeinclude. Exit 0 means every requirement passed.
+Exit 1 reports findings grouped as follows.
+
+* `special` covers links, reparse points, nonregular files, blocked parents
+  and paths under a nested .git marker.
+* `tracked` means an exact index entry, even if the file was deleted.
+* `missing` means the file or a parent was absent.
+* `unconfirmed` means Git did not list that exact file as ignored.
+  This includes visible untracked files.
+* `empty` means a zero-byte ignored file.
+
+Exit 2 indicates an error. Only use `--paths` in private logs.
+The check reads file metadata and Git listings. It cannot validate
+configuration values, prove setup ran or determine whether local
+excludes also exist on another machine. Use a short list of required
+files because Git is queried per path.
+
 ## Check a linked worktree after setup
 
 [Codex issue 60015](https://github.com/openai/codex/issues/60015)
@@ -157,7 +189,7 @@ Listing ignored build caches can consume considerable time and memory.
   usage, Git failure or diagnostics. If either listing emits diagnostics,
   results are provisional, JSON complete is false and warnings lists
   the affected settings. A fatal error may leave stdout empty.
-* Outside worktree mode, two runs of `git ls-files --others -z` compare the same working tree.
+* Outside worktree and required-file modes, two runs of `git ls-files --others -z` compare the same working tree.
   Both use standard excludes except as described above. Git
   environment overrides are cleared for the child processes. Filesystem
   monitoring, optional locks and the untracked cache are disabled.

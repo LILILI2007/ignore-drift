@@ -165,6 +165,60 @@ def worktree(repo, target, show=False):
     return result
 
 
+def require_ignored(repo, names, show=False):
+    def query(*args):
+        data, warning = git(repo, *args)
+        if warning:
+            raise ValueError("Git diagnostics during required input check.")
+        return data
+
+    if query("rev-parse", "--is-inside-work-tree", "--show-prefix") != b"true\n\n":
+        raise ValueError("Expected a Git working tree root.")
+    groups = {key: set() for key in ("missing", "tracked", "special", "unconfirmed", "empty")}
+    required = set(names)
+    for name in sorted(required):
+        parts = name.split("/")
+        if ("\\" in name or ":" in name or any(
+                part in ("", ".", "..") or part.lower() == ".git"
+                or (os.name == "nt" and part.endswith((" ", "."))) for part in parts)):
+            raise ValueError("Use literal root-relative paths with forward slashes.")
+        raw = os.fsencode(name)
+        kind = file_kind(repo, raw)
+        if kind == "special":
+            groups[kind].add(raw)
+            continue
+        parent = repo
+        for part in parts[:-1]:
+            parent = os.path.join(parent, part)
+            if os.path.lexists(os.path.join(parent, ".git")):
+                kind = "special"
+                break
+        if kind == "special":
+            groups[kind].add(raw)
+            continue
+
+        def listed(*options):
+            data = query("--literal-pathspecs", "ls-files", "-z", *options, "--", name)
+            if data and not data.endswith(b"\0"):
+                raise ValueError("Incomplete Git output")
+            return raw in data.split(b"\0")
+
+        if listed("--cached"):
+            groups["tracked"].add(raw)
+        elif kind == "missing":
+            groups[kind].add(raw)
+        elif not listed("--others", "--ignored", "--exclude-standard"):
+            groups["unconfirmed"].add(raw)
+        elif os.lstat(os.path.join(repo, *parts)).st_size == 0:
+            groups["empty"].add(raw)
+    result = dict(setting="require-ignored", complete=True, warnings=[], expected=len(required))
+    for key, items in groups.items():
+        result[key] = {"count": len(items)}
+        if show:
+            result[key]["files"] = list(paths(items))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-C", dest="repo", default=".", help="Git working tree root")
@@ -173,6 +227,8 @@ def main():
                        help="compare core.longpaths instead (Git for Windows)")
     modes.add_argument("--local-excludes", action="store_true",
                        help="compare .gitignore alone with all standard excludes")
+    modes.add_argument("--require-ignored", metavar="FILE", action="append",
+                       help="require an ignored nonempty regular file (repeatable)")
     modes.add_argument("--worktree", metavar="TARGET",
                        help="audit ignored .worktreeinclude files in a linked worktree")
     parser.add_argument("--paths", action="store_true", help="include potentially private filenames")
@@ -180,7 +236,11 @@ def main():
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        if args.worktree is not None:
+        if args.require_ignored:
+            if args.explain:
+                raise ValueError("--explain is unavailable with --require-ignored")
+            result = require_ignored(args.repo, args.require_ignored, args.paths)
+        elif args.worktree is not None:
             if args.explain:
                 raise ValueError("--explain is unavailable with --worktree")
             result = worktree(args.repo, args.worktree, args.paths)
