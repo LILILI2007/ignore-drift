@@ -5,6 +5,8 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 
 def git(repo, *args, data=b"", allow_no_match=False):
@@ -165,6 +167,80 @@ def worktree(repo, target, show=False):
     return result
 
 
+def literal_parts(name):
+    parts = name.split("/")
+    if ("\\" in name or ":" in name or any(
+            part in ("", ".", "..") or part.lower() == ".git"
+            or (os.name == "nt" and part.endswith((" ", "."))) for part in parts)):
+        raise ValueError("Use literal root-relative paths with forward slashes.")
+    return parts
+
+
+def expect_ignored(repo, names, show=False):
+    """Probe staged ignore files without borrowing the caller's local rules."""
+    def query(root, *args, **kwargs):
+        data, warning = git(root, *args, **kwargs)
+        if warning:
+            raise ValueError("Git diagnostics during staged rule check.")
+        return data
+
+    if query(repo, "rev-parse", "--is-inside-work-tree", "--show-prefix") != b"true\n\n":
+        raise ValueError("Expected a Git working tree root.")
+    entries = {}
+    for row in query(repo, "ls-files", "--stage", "-z").split(b"\0"):
+        if row:
+            meta, path = row.split(b"\t", 1)
+            mode, oid, stage = meta.split()
+            if stage != b"0":
+                raise ValueError("Resolve index conflicts before checking staged rules.")
+            entries[path] = (mode, oid.decode("ascii"))
+    groups = {"tracked": set(), "exposed": set()}
+    required = set(names)
+    for name in sorted(required):
+        parts = literal_parts(name)
+        raw = os.fsencode(name)
+        if raw in entries:
+            groups["tracked"].add(raw)
+            continue
+        if any(item.startswith(raw + b"/") for item in entries):
+            raise ValueError("Expected a file path, found a staged directory.")
+        with tempfile.TemporaryDirectory() as temp:
+            query(temp, "init", "-q", "--template=")
+            folder = Path(temp)
+            prefix = b""
+            for i, part in enumerate(parts):
+                rule = entries.get(prefix + b".gitignore")
+                if rule:
+                    mode, oid = rule
+                    if mode not in (b"100644", b"100755"):
+                        raise ValueError("Expected a regular staged .gitignore.")
+                    with (folder / ".gitignore").open("xb") as stream:
+                        stream.write(query(repo, "--no-replace-objects", "cat-file", "blob", oid))
+                if i < len(parts) - 1:
+                    component = prefix + os.fsencode(part)
+                    if component in entries:
+                        raise ValueError("A staged entry blocks the requested path.")
+                    prefix = component + b"/"
+                    folder = folder / part
+                    folder.mkdir()
+            empty = Path(temp) / ".git" / "empty-excludes"
+            empty.touch(exist_ok=False)
+            ignored = query(temp, "-c", "core.ignoreCase=false",
+                            "-c", "core.excludesFile=" + str(empty),
+                            "check-ignore", "--no-index", "--stdin", "-z",
+                            data=raw + b"\0", allow_no_match=True)
+            if not ignored:
+                groups["exposed"].add(raw)
+            elif ignored != raw + b"\0":
+                raise ValueError("Unexpected check-ignore output.")
+    result = dict(setting="expect-ignored", complete=True, warnings=[], expected=len(required))
+    for key, items in groups.items():
+        result[key] = {"count": len(items)}
+        if show:
+            result[key]["files"] = list(paths(items))
+    return result
+
+
 def require_ignored(repo, names, show=False):
     def query(*args):
         data, warning = git(repo, *args)
@@ -177,11 +253,7 @@ def require_ignored(repo, names, show=False):
     groups = {key: set() for key in ("missing", "tracked", "special", "unconfirmed", "empty")}
     required = set(names)
     for name in sorted(required):
-        parts = name.split("/")
-        if ("\\" in name or ":" in name or any(
-                part in ("", ".", "..") or part.lower() == ".git"
-                or (os.name == "nt" and part.endswith((" ", "."))) for part in parts)):
-            raise ValueError("Use literal root-relative paths with forward slashes.")
+        parts = literal_parts(name)
         raw = os.fsencode(name)
         kind = file_kind(repo, raw)
         if kind == "special":
@@ -227,6 +299,8 @@ def main():
                        help="compare core.longpaths instead (Git for Windows)")
     modes.add_argument("--local-excludes", action="store_true",
                        help="compare .gitignore alone with all standard excludes")
+    modes.add_argument("--expect-ignored", metavar="FILE", action="append",
+                       help="check staged ignore coverage for a file, even if absent")
     modes.add_argument("--require-ignored", metavar="FILE", action="append",
                        help="require an ignored nonempty regular file (repeatable)")
     modes.add_argument("--worktree", metavar="TARGET",
@@ -236,7 +310,11 @@ def main():
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        if args.require_ignored:
+        if args.expect_ignored:
+            if args.explain:
+                raise ValueError("--explain is unavailable with --expect-ignored")
+            result = expect_ignored(args.repo, args.expect_ignored, args.paths)
+        elif args.require_ignored:
             if args.explain:
                 raise ValueError("--explain is unavailable with --require-ignored")
             result = require_ignored(args.repo, args.require_ignored, args.paths)

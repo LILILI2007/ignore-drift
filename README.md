@@ -105,6 +105,41 @@ in the false run. Check the warning locally with
 Try a shorter checkout location. This option may have no effect outside
 Git for Windows.
 
+## Check the rules you are about to commit
+
+Would a teammate's editor settings stay out of Git after a fresh clone?
+A personal exclude file can hide a missing shared rule. A rule added to
+the working copy may still be absent from the index. Check the staged
+rules before committing, even when the named files do not exist yet.
+
+```sh
+python ignore_drift.py -C /work/topic --expect-ignored .vscode/settings.json --expect-ignored .env --json
+```
+
+For example, with just `.env` in the staged root .gitignore and no
+tracked settings file, expect exit 1 with one `exposed` path. Stage
+a project rule for `.vscode/settings.json` if the team wants that
+behavior. Rerun with `--paths` locally to identify findings.
+
+* `tracked` counts paths already in the index. Ignore rules alone
+  cannot untrack files.
+* `exposed` counts remaining paths that staged rules do not ignore.
+  Exit 0 means both counts are zero. Exit 2 means a check failed,
+  for example because of an unresolved index conflict.
+
+Use literal root-relative file paths with forward slashes, exact spelling
+and no colon, dot segments or .git components. Each distinct probe uses
+a temporary Git repository with just its ancestor .gitignore blobs from
+the index. Git checks the hypothetical path with case-sensitive matching,
+an empty personal exclude file and no source info/exclude. The source
+checkout and index are left alone. Use trusted local temporary storage.
+Only the relevant rules are copied there. No candidate file data is read.
+
+This models ordinary regular files with matching case. It does not model
+checkout filters, OS-specific aliases, sparse or partial clones, submodules
+or other users' Git settings. Keep the probe list short. Use
+`--require-ignored` instead to require real files in the current checkout.
+
 ## Require local files after setup
 
 A setup script can be present even when it never ran, as reported in
@@ -189,7 +224,7 @@ Listing ignored build caches can consume considerable time and memory.
   usage, Git failure or diagnostics. If either listing emits diagnostics,
   results are provisional, JSON complete is false and warnings lists
   the affected settings. A fatal error may leave stdout empty.
-* Outside worktree and required-file modes, two runs of `git ls-files --others -z` compare the same working tree.
+* In the configuration comparison modes, two runs of `git ls-files --others -z` compare the same working tree.
   Both use standard excludes except as described above. Git
   environment overrides are cleared for the child processes. Filesystem
   monitoring, optional locks and the untracked cache are disabled.

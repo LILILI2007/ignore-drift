@@ -48,6 +48,67 @@ class Tests(unittest.TestCase):
             (self.repo / name).write_bytes(b"secret fixture")
         return target
 
+    def stage_rules(self, rules):
+        self.git("config", "core.autocrlf", "false")
+        (self.repo / ".gitignore").write_bytes(rules)
+        self.git("add", "-f", ".gitignore")
+
+    def test_staged_ignores_absent(self):
+        self.stage_rules(b".env\n.vscode/\n")
+        (self.repo / ".gitignore").unlink()
+        self.cli("--expect-ignored", ".env", "--expect-ignored", ".vscode/settings.json")
+        self.assertFalse((self.repo / ".vscode").exists())
+        self.assertFalse((self.repo / ".gitignore").exists())
+
+    def test_staged_not_working(self):
+        self.stage_rules(b"README\n")
+        (self.repo / ".gitignore").write_bytes(b".env\n")
+        before = self.git("ls-files", "-s")
+        p = self.cli("--expect-ignored", ".env", "--json", code=1)
+        self.assertEqual(json.loads(p.stdout)["exposed"]["count"], 1)
+        self.assertNotIn(b".env", p.stdout)
+        self.assertEqual(self.git("ls-files", "-s"), before)
+
+    def test_staged_ignores_local_excludes(self):
+        (self.root / "empty").write_bytes(b"*.cache\n")
+        info = self.repo / ".git/info"
+        info.mkdir(exist_ok=True)
+        (info / "exclude").write_bytes(b".env\n")
+        p = self.cli("--expect-ignored", "a.cache", "--expect-ignored", ".env", code=1)
+        self.assertIn(b"exposed 2", p.stdout)
+
+    def test_staged_nested_negation(self):
+        self.stage_rules(b"*.json\n")
+        folder = self.repo / "cfg"
+        folder.mkdir()
+        (folder / ".gitignore").write_bytes(b"!keep.json\n")
+        self.git("add", "cfg/.gitignore")
+        p = self.cli("--expect-ignored", "cfg/keep.json", "--expect-ignored", "cfg/drop.json",
+                     "--paths", "--json", code=1)
+        self.assertEqual(json.loads(p.stdout)["exposed"]["files"], [{"path": "cfg/keep.json"}])
+
+    def test_staged_tracked(self):
+        self.stage_rules(b".env\n")
+        (self.repo / ".env").touch()
+        self.git("add", "-f", ".env")
+        (self.repo / ".env").unlink()
+        p = self.cli("--expect-ignored", ".env", code=1)
+        self.assertIn(b"tracked 1", p.stdout)
+
+    def test_staged_exact_case(self):
+        self.stage_rules(b"*.tmp\n")
+        self.git("config", "core.ignoreCase", "true")
+        self.cli("--expect-ignored", "UPPER.TMP", code=1)
+
+    def test_staged_blocked(self):
+        self.stage_rules(b"*.tmp\n")
+        self.cli("--expect-ignored", ".gitignore/file.tmp", code=2)
+
+    def test_staged_invalid(self):
+        self.cli("--expect-ignored", "../secret", code=2)
+        self.cli("--expect-ignored", ".git/info/exclude", code=2)
+        self.cli("--expect-ignored", "file", "--explain", code=2)
+
     def test_required_missing_both(self):
         target = self.linked()
         p = self.cli("--require-ignored", ".env.absent", "--json", repo=target, code=1)
