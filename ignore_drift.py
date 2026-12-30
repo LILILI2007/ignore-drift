@@ -1,4 +1,4 @@
-"""Compare the untracked files Git lists under two settings."""
+"""Compare Git ignore behavior across settings, worktrees or commits."""
 import argparse
 import json
 import os
@@ -176,6 +176,79 @@ def literal_parts(name):
     return parts
 
 
+def tracked_snapshot(repo, revision):
+    def query(root, *args, **kwargs):
+        data, warning = git(root, "--no-replace-objects", *args, **kwargs)
+        if warning:
+            raise ValueError("Git diagnostics during tracked comparison.")
+        return data
+
+    commit = query(repo, "rev-parse", "--verify", "--end-of-options",
+                   revision + "^{commit}").strip().decode("ascii")
+    listing = query(repo, "ls-tree", "-r", "--full-tree", "-z", commit)
+    files = set()
+    rules = {}
+    directories = {}
+    for row in listing.split(b"\0"):
+        if not row:
+            continue
+        meta, raw = row.split(b"\t", 1)
+        mode, kind, oid = meta.split()
+        parts = literal_parts(os.fsdecode(raw))
+        if os.fsencode("/".join(parts)) != raw:
+            raise ValueError("Unsupported filename encoding.")
+        if os.name == "nt":
+            parent = ""
+            for part in parts:
+                parent += "/" + part
+                if directories.setdefault(parent.casefold(), parent) != parent:
+                    raise ValueError("Ambiguous case on Windows.")
+            if parts[-1].lower() == ".gitignore" and parts[-1] != ".gitignore":
+                raise ValueError("Ambiguous rule filename on Windows.")
+        if parts[-1] == ".gitignore":
+            if mode not in (b"100644", b"100755"):
+                raise ValueError("Expected regular .gitignore files.")
+            rules[tuple(parts[:-1])] = oid.decode("ascii")
+        if kind == b"blob":
+            files.add(raw)
+    if not rules or not files:
+        return files, set()
+
+    with tempfile.TemporaryDirectory() as temp:
+        query(temp, "init", "-q", "--template=")
+        created = {(): Path(temp)}
+        for parts, oid in rules.items():
+            for i in range(1, len(parts) + 1):
+                prefix = parts[:i]
+                if prefix not in created:
+                    folder = created[prefix[:-1]] / prefix[-1]
+                    folder.mkdir()
+                    created[prefix] = folder
+            with (created[parts] / ".gitignore").open("xb") as stream:
+                stream.write(query(repo, "cat-file", "blob", oid))
+        empty = Path(temp) / ".git" / "empty-excludes"
+        empty.touch(exist_ok=False)
+        output = query(temp, "-c", "core.ignoreCase=false", "-c", "core.excludesFile=" + str(empty),
+                       "check-ignore", "--no-index", "--stdin", "-z",
+                       data=b"\0".join(sorted(files)) + b"\0", allow_no_match=True)
+        ignored = set(output.split(b"\0")) - {b""}
+        if not ignored <= files or (output and not output.endswith(b"\0")):
+            raise ValueError("Unexpected check-ignore output.")
+        return files, ignored
+
+
+def tracked_delta(repo, revisions, show=False):
+    base, previous = tracked_snapshot(repo, revisions[0])
+    _, current = tracked_snapshot(repo, revisions[1])
+    result = dict(setting="tracked-delta", complete=True, warnings=[])
+    for key, items in (("newly_matched", (current - previous) & base),
+                       ("added_matched", current - base)):
+        result[key] = {"count": len(items)}
+        if show:
+            result[key]["files"] = list(paths(items))
+    return result
+
+
 def expect_ignored(repo, names, show=False):
     """Probe staged ignore files without borrowing the caller's local rules."""
     def query(root, *args, **kwargs):
@@ -295,6 +368,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-C", dest="repo", default=".", help="Git working tree root")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--tracked-delta", nargs=2, metavar=("BASE", "HEAD"),
+                       help="find newly ignored tracked paths between commits")
     modes.add_argument("--longpaths", action="store_true",
                        help="compare core.longpaths instead (Git for Windows)")
     modes.add_argument("--local-excludes", action="store_true",
@@ -310,7 +385,11 @@ def main():
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        if args.expect_ignored:
+        if args.tracked_delta:
+            if args.explain:
+                raise ValueError("--explain is unavailable with --tracked-delta")
+            result = tracked_delta(args.repo, args.tracked_delta, args.paths)
+        elif args.expect_ignored:
             if args.explain:
                 raise ValueError("--explain is unavailable with --expect-ignored")
             result = expect_ignored(args.repo, args.expect_ignored, args.paths)

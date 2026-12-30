@@ -32,6 +32,51 @@ class Tests(unittest.TestCase):
         self.assertEqual(p.returncode, code, p.stderr)
         return p
 
+    def save_commit(self):
+        self.git("add", "-f", ".")
+        self.git("-c", "user.name=Tests", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+    def test_tracked_delta(self):
+        self.stage_rules(b"old.log\n")
+        folder = self.repo / "src dir"
+        folder.mkdir()
+        for name in ("a.py", "keep.py", "old.log"):
+            (folder / name).touch()
+        self.save_commit()
+        (folder / ".gitignore").write_bytes(b"*.py\n!keep.py\n")
+        (folder / "new.py").touch()
+        self.save_commit()
+        expected = set(self.git("ls-files", "-ci", "-z", "--exclude-per-directory=.gitignore")
+                       .rstrip(b"\0").split(b"\0"))
+        self.assertEqual(expected, {b"src dir/old.log", b"src dir/a.py", b"src dir/new.py"})
+        (folder / ".gitignore").write_bytes(b"")
+        (self.repo / ".git/info").mkdir(exist_ok=True)
+        (self.repo / ".git/info/exclude").write_bytes(b"*.py\n")
+        (self.root / "empty").write_bytes(b"*.log\n")
+        self.stage_rules(b"*\n")
+        index = (self.repo / ".git/index").read_bytes()
+        flags = ["--tracked-delta", "HEAD~1", "HEAD"]
+        result = json.loads(self.cli(*flags, "--paths", "--json", code=1).stdout)
+        self.assertEqual(result["newly_matched"]["files"], [dict(path="src dir/a.py")])
+        self.assertEqual(result["added_matched"]["files"], [dict(path="src dir/new.py")])
+        self.assertNotIn(b"src dir", self.cli(*flags, code=1).stdout)
+        self.cli("--tracked-delta", "HEAD", "HEAD~1")
+        self.assertEqual(index, (self.repo / ".git/index").read_bytes())
+
+    def test_tracked_parent(self):
+        (self.repo / "nested").mkdir()
+        (self.repo / "nested/file").touch()
+        self.save_commit()
+        self.stage_rules(b"nested/\n")
+        self.save_commit()
+        self.assertIn(b"nested/file", self.cli("--tracked-delta", "HEAD^", "HEAD",
+                                               "--paths", code=1).stdout)
+
+    def test_tracked_usage(self):
+        self.cli("--tracked-delta", "missing", "HEAD", code=2)
+        self.cli("--tracked-delta", "HEAD", "HEAD", "--explain", code=2)
+
     def linked(self):
         self.git("config", "core.autocrlf", "false")
         (self.repo / ".worktreeinclude").write_bytes(

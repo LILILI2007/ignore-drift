@@ -22,6 +22,41 @@ Use the working tree root. Omit -C if already there. Default reports
 include counts only. Use `--paths` locally to investigate. Names can
 reveal private information. JSON uses path_hex for non-UTF-8 names.
 
+## Review newly ignored tracked files between commits
+
+Some tools use ignore rules even on tracked source files. A new rule
+can change lint coverage without removing anything from Git. See this
+[lint coverage report](https://github.com/swarm-ax/swarmready/issues/378).
+From a trusted repository with both commits available, run
+
+```sh
+python ignore_drift.py --tracked-delta HEAD~1 HEAD --paths --json
+```
+
+For a branch review, substitute the merge base and branch tip. The
+comparison uses the two exact commits you specify. It does no fetch
+or checkout. Exit 1 flags either category below.
+
+* `newly_matched` counts paths present as files in both trees that
+  only match ignore rules in the second tree.
+* `added_matched` counts matched paths added in the second tree,
+  including rename destinations. Old matches and removals stay quiet.
+
+For example, commit `src/app.py`, then commit a new `*.py` rule.
+Expect one newly matched path. Review whether to narrow the rule or
+configure your linter explicitly. This checks Git pattern matches.
+The result cannot establish whether a particular tool skipped a file.
+
+For each commit the script reads the tree and writes only committed
+`.gitignore` blobs into an isolated temporary repository. It sends
+tracked blob paths (including symlinks) to case-sensitive
+`git check-ignore --no-index` in a batch. Local, global, index and
+working tree ignore edits are excluded. Temporary space scales with
+the rules and memory with the path lists. Submodules are skipped.
+Use trusted history with regular ignore files and locally representable
+paths. Unsupported names such as those containing colons or backslashes,
+Windows case collisions and Git warnings can stop the check with exit 2.
+
 ## Try a mismatch
 
 In a fresh folder, run `git init`. Save a UTF-8 file named
@@ -230,7 +265,7 @@ Listing ignored build caches can consume considerable time and memory.
   monitoring, optional locks and the untracked cache are disabled.
 * Use a trusted, stable checkout. Large untracked sets take memory.
   Index matching and filesystem behavior also affect results. This
-  does not emulate another OS, inspect tracked contents, recurse into
+  does not emulate another OS, inspect tracked contents beyond ignore rules, recurse into
   submodules or guarantee that a file is safe to commit.
 * Run `python -m unittest -v` in the extracted directory. Tests use
   temporary Git repositories, including a comparison with git add -n.
